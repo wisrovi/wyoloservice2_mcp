@@ -1,4 +1,4 @@
-"""Study artifact download tools using MLflow client."""
+"""Study artifact download tools using HTTP-first MLflow streaming."""
 
 import os
 import shutil
@@ -6,60 +6,86 @@ import tempfile
 from typing import Any, Dict, Optional
 
 from wyolo_mcp.utils.credentials import get_credentials
+from wyolo_mcp.utils.mlflow_helper import extract_run_fitness, resolve_study_runs
+from wyolo_mcp.utils.mlflow_http import download_artifact_directory, download_artifact_to_file
+
+_FILE_ARTIFACT_CANDIDATES: Dict[str, tuple[str, ...]] = {
+    "best_weights": ("model_weights/best.pt", "weights/best.pt", "pytorch_model.pth", "best.pt"),
+    "llm_report": (
+        "extras/llm/LLM_Report.docx",
+        "extras/llm/LLM_Report.md",
+        "extras/GLOBAL_RESEARCH_EXPLANATION.md",
+        "llm.md",
+        "report/LLM_Report.docx",
+        "report/GLOBAL_RESEARCH_EXPLANATION.md",
+    ),
+    "latex_tables": ("extras/paper_table_results/comparative_metrics.tex", "latex/table_results.tex", "table_results.tex"),
+    "confusion_matrix": (
+        "evaluation_metrics/confusion_matrix.png",
+        "confusion_matrix.png",
+        "evaluation_metrics/confusion_matrix_normalized.png",
+    ),
+    "results_csv": ("evaluation_metrics/results.csv", "results.csv"),
+}
+
+_DEFAULT_FILE_PREFIX: Dict[str, str] = {
+    "best_weights": "best",
+    "llm_report": "report",
+    "latex_tables": "comparative_metrics",
+    "confusion_matrix": "confusion_matrix",
+    "results_csv": "results",
+}
 
 
 def download_mlflow_study_artifacts(study_id: str) -> Dict[str, Any]:
-    """Download all artifacts for an entire NeuralForge Study from MLflow.
+    """Download all artifacts for a NeuralForge Study from MLflow into a ZIP archive.
 
     Args:
-        study_id: Target study identifier.
+        study_id: Target study UUID or experiment name.
 
     Returns:
-        Dict[str, Any]: Destination zip path and execution summary.
+        Dict[str, Any]: Destination zip path and execution summary, or error details.
     """
     try:
         creds = get_credentials()
-        mlflow_uri = f"http://{creds['control_host']}:5000"
     except Exception as exc:
         return {"error": f"Failed to retrieve cluster credentials: {exc}"}
 
+    resolved = resolve_study_runs(creds, study_id)
+    if "error" in resolved:
+        return {"error": resolved["error"]}
+
+    runs = resolved["runs"]
+    if not runs:
+        return {"error": f"No trials found for study {study_id}"}
+
+    mlflow_uri: str = resolved["mlflow_uri"]
+    mlflow_client = resolved.get("client")
+    temp_dir = tempfile.mkdtemp(prefix=f"study_{study_id}_")
+    sdk_scratch = tempfile.mkdtemp(prefix=f"study_sdk_{study_id}_")
     try:
-        from mlflow.client import MlflowClient
-
-        client = MlflowClient(tracking_uri=mlflow_uri)
-        experiment = client.get_experiment_by_name(study_id)
-        if not experiment:
-            try:
-                experiment = client.get_experiment(study_id)
-            except Exception:
-                pass
-
-        if not experiment:
-            return {"error": f"Could not find MLflow experiment: {study_id}"}
-
-        runs = client.search_runs(experiment_ids=[experiment.experiment_id])
-        if not runs:
-            return {"error": f"No trials found for study {study_id}"}
-
-        temp_dir = tempfile.mkdtemp(prefix=f"study_{study_id}_")
+        total_files = 0
         for run in runs:
-            run_dir = os.path.join(temp_dir, f"trial_{run.info.run_id}")
+            run_dir = os.path.join(temp_dir, f"trial_{run['run_id']}")
             os.makedirs(run_dir, exist_ok=True)
-            client.download_artifacts(run.info.run_id, "", dst_path=run_dir)
+            total_files += download_artifact_directory(
+                mlflow_uri, run["run_id"], "", run_dir, sdk_scratch, client=mlflow_client
+            )
 
-        zip_path = os.path.join(tempfile.gettempdir(), f"study_artifacts_{study_id}")
-        shutil.make_archive(zip_path, "zip", temp_dir)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
+        zip_base = os.path.join(tempfile.gettempdir(), f"study_artifacts_{study_id}")
+        shutil.make_archive(zip_base, "zip", temp_dir)
         return {
             "success": True,
-            "zip_path": f"{zip_path}.zip",
-            "message": f"Artifacts for {len(runs)} trials downloaded and zipped successfully.",
+            "zip_path": f"{zip_base}.zip",
+            "trials_count": len(runs),
+            "files_count": total_files,
+            "message": f"Artifacts for {len(runs)} trials ({total_files} files) downloaded and zipped successfully.",
         }
-    except ImportError:
-        return {"error": "Required library 'mlflow' is not installed in the MCP environment."}
     except Exception as exc:
         return {"error": f"Failed to download study artifacts from MLflow: {exc}"}
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(sdk_scratch, ignore_errors=True)
 
 
 def download_study_artifact(
@@ -68,96 +94,82 @@ def download_study_artifact(
     trial_id: Optional[str] = None,
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Download a specific artifact from MLflow without downloading full zip.
+    """Download a specific study artifact via MLflow HTTP ``/get-artifact``.
+
+    Supports ``best_weights``, ``llm_report``, ``xai_heatmaps``, ``latex_tables``,
+    ``confusion_matrix``, and ``results_csv``, checking primary + legacy paths.
 
     Args:
-        study_id: Target study UUID.
-        artifact_type: Type of artifact ('best_weights', 'llm_report', 'xai_heatmaps', 'latex_tables').
-        trial_id: Optional specific trial/run ID.
-        output_path: Optional destination path on local disk.
+        study_id: Target study UUID or experiment identifier.
+        artifact_type: Target artifact category name.
+        trial_id: Optional specific MLflow run ID to download from.
+        output_path: Optional destination file or directory path on local disk.
 
     Returns:
-        Dict[str, Any]: Download status and local file path.
+        Dict[str, Any]: Download status, resolved run ID, and local destination path.
     """
+    supported = set(_FILE_ARTIFACT_CANDIDATES.keys()) | {"xai_heatmaps"}
+    if artifact_type not in supported:
+        return {"success": False, "error": f"Unknown artifact_type '{artifact_type}'. Supported: {sorted(supported)}"}
+
     try:
         creds = get_credentials()
-        mlflow_uri = f"http://{creds['control_host']}:5000"
     except Exception as exc:
         return {"error": f"Failed to retrieve cluster credentials: {exc}"}
 
-    try:
-        from mlflow.client import MlflowClient
+    resolved = resolve_study_runs(creds, study_id)
+    if "error" in resolved:
+        return {"error": resolved["error"]}
 
-        client = MlflowClient(tracking_uri=mlflow_uri)
-        experiment = client.get_experiment_by_name(study_id)
-        if not experiment:
-            try:
-                experiment = client.get_experiment(study_id)
-            except Exception:
-                pass
-        if not experiment:
-            return {"error": f"Study {study_id} not found in MLflow."}
+    runs = list(resolved["runs"])
+    if not runs:
+        return {"error": f"No trials found for study {study_id}"}
 
-        runs = client.search_runs(experiment_ids=[experiment.experiment_id])
-        if not runs:
-            return {"error": f"No trials found for study {study_id}"}
-
+    if trial_id:
+        matched = [r for r in runs if r["run_id"] == trial_id]
+        if not matched:
+            return {"success": False, "error": f"Trial '{trial_id}' not found in study '{study_id}'."}
+        target_run = matched[0]
+    else:
+        runs.sort(
+            key=lambda r: extract_run_fitness(r["metrics"]) if extract_run_fitness(r["metrics"]) is not None else -1.0,
+            reverse=True,
+        )
         target_run = runs[0]
-        if trial_id:
-            for r in runs:
-                if r.info.run_id == trial_id:
-                    target_run = r
-                    break
-        else:
-            runs.sort(
-                key=lambda r: r.data.metrics.get("fitness", r.data.metrics.get("metrics/mAP50-95(B)", 0.0)),
-                reverse=True,
+
+    run_id: str = target_run["run_id"]
+    mlflow_uri: str = resolved["mlflow_uri"]
+    mlflow_client = resolved.get("client")
+    temp_dir = tempfile.mkdtemp(prefix=f"artifact_{study_id}_")
+
+    try:
+        if artifact_type == "xai_heatmaps":
+            final_dir = os.path.abspath(output_path) if output_path else os.path.abspath(f"heatmaps_{study_id}")
+            count = download_artifact_directory(
+                mlflow_uri, run_id, "extras/model_focus", final_dir, temp_dir, client=mlflow_client
             )
-            target_run = runs[0]
+            if count > 0:
+                return {"success": True, "artifact_type": artifact_type, "directory_path": final_dir, "files_count": count, "run_id": run_id}
+            return {"success": False, "error": f"extras/model_focus heatmaps not found in run {run_id}"}
 
-        run_id = target_run.info.run_id
-        temp_dir = tempfile.mkdtemp(prefix=f"artifact_{study_id}_")
-
-        if artifact_type == "best_weights":
-            dest_dir = client.download_artifacts(run_id, "weights/best.pt", dst_path=temp_dir)
-            target_file = dest_dir if os.path.exists(dest_dir) else os.path.join(client.download_artifacts(run_id, "weights", dst_path=temp_dir), "best.pt")
-            final_dest = output_path or os.path.abspath(f"best_{study_id}.pt")
-            if os.path.exists(target_file):
-                shutil.copy2(target_file, final_dest)
-                return {"success": True, "artifact_type": artifact_type, "file_path": final_dest, "run_id": run_id}
-            return {"error": f"best.pt not found in run {run_id}"}
-
-        elif artifact_type == "llm_report":
-            downloaded = client.download_artifacts(run_id, "report", dst_path=temp_dir)
-            docx_file = os.path.join(downloaded, "LLM_Report.docx")
-            md_file = os.path.join(downloaded, "GLOBAL_RESEARCH_EXPLANATION.md")
-            chosen = docx_file if os.path.exists(docx_file) else md_file
-            if os.path.exists(chosen):
-                ext = ".docx" if chosen.endswith(".docx") else ".md"
-                final_dest = output_path or os.path.abspath(f"report_{study_id}{ext}")
-                shutil.copy2(chosen, final_dest)
-                return {"success": True, "artifact_type": artifact_type, "file_path": final_dest, "run_id": run_id}
-            return {"error": f"LLM report not found in run {run_id}"}
-
-        elif artifact_type == "xai_heatmaps":
-            downloaded = client.download_artifacts(run_id, "extras/model_focus", dst_path=temp_dir)
-            final_dest = output_path or os.path.abspath(f"heatmaps_{study_id}")
-            if os.path.exists(downloaded):
-                shutil.copytree(downloaded, final_dest, dirs_exist_ok=True)
-                return {"success": True, "artifact_type": artifact_type, "directory_path": final_dest, "run_id": run_id}
-            return {"error": f"extras/model_focus not found in run {run_id}"}
-
-        elif artifact_type == "latex_tables":
-            downloaded = client.download_artifacts(run_id, "latex", dst_path=temp_dir)
-            tex_file = os.path.join(downloaded, "table_results.tex")
-            if os.path.exists(tex_file):
-                final_dest = output_path or os.path.abspath(f"table_results_{study_id}.tex")
-                shutil.copy2(tex_file, final_dest)
-                return {"success": True, "artifact_type": artifact_type, "file_path": final_dest, "run_id": run_id}
-            return {"error": f"latex tables not found in run {run_id}"}
-
-        return {"error": f"Unknown artifact_type '{artifact_type}'."}
-    except ImportError:
-        return {"error": "Required library 'mlflow' is not installed in the MCP environment."}
+        candidates = _FILE_ARTIFACT_CANDIDATES[artifact_type]
+        for rel_path in candidates:
+            ext = os.path.splitext(rel_path)[1]
+            prefix = _DEFAULT_FILE_PREFIX[artifact_type]
+            staged_file = os.path.join(temp_dir, os.path.basename(rel_path))
+            if download_artifact_to_file(mlflow_uri, run_id, rel_path, staged_file, temp_dir, client=mlflow_client):
+                final_dest = os.path.abspath(output_path) if output_path else os.path.abspath(f"{prefix}_{study_id}{ext}")
+                os.makedirs(os.path.dirname(final_dest) or ".", exist_ok=True)
+                shutil.copy2(staged_file, final_dest)
+                return {
+                    "success": True,
+                    "artifact_type": artifact_type,
+                    "artifact_source_path": rel_path,
+                    "file_path": final_dest,
+                    "run_id": run_id,
+                }
+        return {"success": False, "error": f"Artifact '{artifact_type}' not found in run {run_id} (checked: {list(candidates)})."}
     except Exception as exc:
         return {"error": f"Failed to download study artifact: {exc}"}
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)

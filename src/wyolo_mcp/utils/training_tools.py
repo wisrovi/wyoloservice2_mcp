@@ -12,15 +12,18 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..",
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from dto.training_config_dto import TrainingConfig
+from dto.training_config_dto import TrainingConfig, normalize_sampler
 from wyolo_mcp.utils.credentials import get_credentials
 
 
 def generate_training_yaml(config: TrainingConfig, output_dir: str = ".") -> Dict[str, Any]:
     """Generate a NeuralForgeAI training YAML configuration file and save it to disk.
 
+    Normalizes Optuna sampler names (``TPESampler``, ``CmaEsSampler``, ``RandomSampler``)
+    and ensures ``n_trials`` avoids redundant duplicates when no search space exists.
+
     Args:
-        config: TrainingConfig instance defining study parameters.
+        config: ``TrainingConfig`` instance defining study parameters.
         output_dir: Directory where the YAML configuration will be written.
 
     Returns:
@@ -35,14 +38,21 @@ def generate_training_yaml(config: TrainingConfig, output_dir: str = ".") -> Dic
             "pose": "metrics/mAP50-95(P)",
         }
         fitness_metric = fitness_mapping.get(config.task, "metrics/mAP50-95(B)")
+        canonical_sampler = normalize_sampler(config.sampler)
+
+        models_list = list(config.models) if config.models else ["yolo26n.pt"]
+        imgsz_list = list(config.imgsz) if config.imgsz else [640]
+        resolved_trials = int(config.n_trials) if config.n_trials is not None else (
+            1 if (len(models_list) <= 1 and len(imgsz_list) <= 1) else min(len(models_list) * len(imgsz_list), 10)
+        )
 
         try:
             author = getpass.getuser()
         except Exception:
             author = socket.gethostname()
 
-        yaml_config = {
-            "model": config.models[0] if config.models else "yolo26n.pt",
+        yaml_config: Dict[str, Any] = {
+            "model": models_list[0],
             "type": "yolo",
             "style": config.task,
             "metadata": {
@@ -55,7 +65,7 @@ def generate_training_yaml(config: TrainingConfig, output_dir: str = ".") -> Dic
                 "data": config.dataset,
                 "epochs": config.epochs,
                 **({"time": float(config.time)} if (config.time is not None and config.time > 0) else {}),
-                "imgsz": config.imgsz[0] if config.imgsz else 640,
+                "imgsz": imgsz_list[0],
             },
             "post_train": {
                 "xai": config.enable_xai,
@@ -68,13 +78,13 @@ def generate_training_yaml(config: TrainingConfig, output_dir: str = ".") -> Dic
                 "direction": "maximize",
                 "fitness": fitness_metric,
                 "algorithm": "optuna",
-                "sampler": config.sampler,
+                "sampler": canonical_sampler,
                 "tune": False,
-                "n_trials": config.n_trials,
+                "n_trials": resolved_trials,
                 "search_space": {
-                    "model": ["choice"] + config.models if config.models else ["choice", "yolo26n.pt"],
+                    "model": ["choice"] + models_list,
                     "train": {
-                        "imgsz": ["choice"] + config.imgsz if config.imgsz else ["choice", 640],
+                        "imgsz": ["choice"] + imgsz_list,
                     },
                 },
             },
@@ -88,9 +98,11 @@ def generate_training_yaml(config: TrainingConfig, output_dir: str = ".") -> Dic
             yaml_config["start_at"] = config.start_at
             yaml_config["sweeper"]["start_at"] = config.start_at
 
-        output_path = os.path.abspath(os.path.join(output_dir, f"{config.name}.yaml"))
-        with open(output_path, "w", encoding="utf-8") as f:
-            yaml.dump(yaml_config, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+        abs_dir = os.path.abspath(output_dir)
+        os.makedirs(abs_dir, exist_ok=True)
+        output_path = os.path.join(abs_dir, f"{config.name}.yaml")
+        with open(output_path, "w", encoding="utf-8") as file_obj:
+            yaml.dump(yaml_config, file_obj, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
         return {"success": True, "yaml_path": output_path, "message": f"YAML configuration saved to {output_path}"}
     except Exception as exc:
@@ -108,13 +120,13 @@ async def launch_training(
 
     Args:
         yaml_path: Absolute local file path to YAML file.
-        mode: Execution mode ('public' or 'private').
-        worker_name: Specific worker name or IP for private queue.
-        priority: Priority in public queue ('high', 'medium', 'low').
+        mode: Execution mode (``'public'`` or ``'private'``).
+        worker_name: Specific worker name or IP for private queue routing.
+        priority: Priority in public queue (``'high'``, ``'medium'``, ``'low'``).
         start_at: Optional delayed start time string.
 
     Returns:
-        Dict[str, Any]: Submission response with study_id or error detail.
+        Dict[str, Any]: Submission response with ``study_id`` or error detail.
     """
     try:
         creds = get_credentials()
@@ -124,19 +136,21 @@ async def launch_training(
     if not os.path.exists(yaml_path):
         return {"error": f"YAML file not found at {yaml_path}"}
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=30.0) as client:
         try:
-            with open(yaml_path, "r", encoding="utf-8") as f:
-                yaml_content = f.read()
+            with open(yaml_path, "r", encoding="utf-8") as file_obj:
+                yaml_content = file_obj.read()
 
             filename = os.path.basename(yaml_path)
             try:
                 parsed_yaml = yaml.safe_load(yaml_content)
                 if isinstance(parsed_yaml, dict):
+                    sweeper_cfg = parsed_yaml.get("sweeper") or {}
+                    schedule_cfg = parsed_yaml.get("schedule") or {}
                     in_yaml_worker = (
-                        parsed_yaml.get("sweeper", {}).get("debug")
+                        sweeper_cfg.get("debug")
                         or parsed_yaml.get("debug")
-                        or parsed_yaml.get("sweeper", {}).get("target_worker_queue")
+                        or sweeper_cfg.get("target_worker_queue")
                     )
                     if in_yaml_worker and not worker_name:
                         worker_name = str(in_yaml_worker)
@@ -144,9 +158,9 @@ async def launch_training(
                     if not start_at:
                         in_yaml_start = (
                             parsed_yaml.get("start_at")
-                            or parsed_yaml.get("sweeper", {}).get("start_at")
-                            or parsed_yaml.get("schedule", {}).get("start_after")
-                            or parsed_yaml.get("schedule", {}).get("start_at")
+                            or sweeper_cfg.get("start_at")
+                            or schedule_cfg.get("start_after")
+                            or schedule_cfg.get("start_at")
                         )
                         if in_yaml_start:
                             start_at = str(in_yaml_start)
@@ -166,11 +180,11 @@ async def launch_training(
                 study_id = resp_data.get("study_id")
                 if study_id:
                     try:
-                        with open(yaml_path, "r", encoding="utf-8") as f:
-                            pyaml = yaml.safe_load(f)
+                        with open(yaml_path, "r", encoding="utf-8") as file_obj:
+                            pyaml = yaml.safe_load(file_obj)
                         pyaml["study_id"] = study_id
-                        with open(yaml_path, "w", encoding="utf-8") as f:
-                            yaml.dump(pyaml, f, default_flow_style=False)
+                        with open(yaml_path, "w", encoding="utf-8") as file_obj:
+                            yaml.dump(pyaml, file_obj, default_flow_style=False)
                         resp_data["message"] = f"Training launched. study_id '{study_id}' saved to {yaml_path}"
                     except Exception as exc:
                         resp_data["warning"] = f"Launched, but failed to save study_id: {exc}"

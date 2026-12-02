@@ -4,7 +4,7 @@ from wpipe import Pipeline
 
 from states.mcp_startup_step import mcp_startup_step
 
-VERSION: str = "0.5.2"
+VERSION: str = "0.5.3"
 
 
 def mcp_server_pipeline() -> Pipeline:

@@ -20,7 +20,7 @@ async def get_study_details(study_id: str) -> Dict[str, Any]:
     except Exception as exc:
         return {"error": str(exc)}
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         try:
             response = await client.get(f"{creds['api_url']}/study/{study_id}")
             if response.status_code == 200:
@@ -44,7 +44,7 @@ async def cancel_study(study_id: str) -> Dict[str, Any]:
     except Exception as exc:
         return {"error": str(exc)}
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         try:
             response = await client.post(f"{creds['api_url']}/study/{study_id}/cancel")
             if response.status_code == 200:

@@ -1,14 +1,18 @@
-"""Unit tests for NeuralForgeAI MCP YAML generation with optional train.time parameter."""
+"""Unit tests for credentials parsing, environment fallback, and core YAML/pause helpers."""
 
+import json
 from typing import Any, Optional
+import pytest
+
+from wyolo_mcp.utils import credentials as creds_mod
 
 
 def build_train_block(epochs: int, time_val: Optional[float]) -> dict[str, Any]:
-    """Helper function to build a train configuration dictionary.
+    """Helper function to construct a train block dictionary with optional duration cap.
 
     Args:
-        epochs (int): Number of training epochs.
-        time_val (Optional[float]): Optional training duration limit in hours.
+        epochs: Number of training epochs.
+        time_val: Optional training duration limit in hours.
 
     Returns:
         dict[str, Any]: Constructed train configuration dictionary.
@@ -22,19 +26,11 @@ def build_train_block(epochs: int, time_val: Optional[float]) -> dict[str, Any]:
     }
 
 
-def test_example() -> None:
-    """A baseline test validating that the test suite is configured correctly."""
-    assert True
-
-
 def test_mcp_generate_yaml_optional_time_field() -> None:
     """Validates that generate_training_yaml only includes 'train.time' when explicitly > 0.
 
-    This test checks:
-    1. When 'time' is None (default), the generated 'train' block omits 'time' so Ultralytics
-       trains using 'epochs'.
-    2. When 'time' is set to a positive float (e.g. 30.0), the generated 'train' block includes
-       'time: 30.0'.
+    Checks both the default None path (omitting 'time' so Ultralytics uses 'epochs')
+    and the explicit positive float path (emitting 'time: 30.0').
     """
     block_without_time = build_train_block(epochs=230, time_val=None)
     assert "time" not in block_without_time
@@ -45,18 +41,72 @@ def test_mcp_generate_yaml_optional_time_field() -> None:
 
 
 def test_mcp_pause_until_time_calculation() -> None:
-    """Validates that pause until_time string 'HH:MM' correctly computes future timestamp."""
-    from datetime import datetime, timedelta
+    """Validates that compute_temporal_expiry parses 'HH:MM' wall-clock strings into future timestamps."""
+    from wyolo_mcp.utils.celery_helper import compute_temporal_expiry
+    import time
 
-    until_str = "18:30"
-    parts = until_str.strip().split(":")
-    th, tm = int(parts[0]), int(parts[1])
-    now_dt = datetime.now()
-    target_dt = now_dt.replace(hour=th, minute=tm, second=0, microsecond=0)
-    if target_dt <= now_dt:
-        target_dt += timedelta(days=1)
+    exp_ts, eff_hours = compute_temporal_expiry(hours=4.0, until_time="18:30")
+    assert exp_ts > time.time()
+    assert 0.0 <= eff_hours <= 24.0
 
-    assert target_dt > now_dt
-    assert target_dt.hour == 18
-    assert target_dt.minute == 30
-    assert target_dt.second == 0
+
+def test_set_cluster_credentials_preserves_custom_port_and_strips_control_host(
+    tmp_path, monkeypatch
+) -> None:
+    """Validates that set_cluster_credentials handles bare IP, host:port, and full URL inputs.
+
+    Specifically verifies that passing '192.168.10.252:32442' preserves port 32442 in
+    'api_url' while stripping ':32442' from 'control_host' so Redis/MLflow/MinIO/CIFS
+    never build malformed double-port addresses.
+    """
+    cfg_file = tmp_path / "mcp_config.json"
+    monkeypatch.setattr(creds_mod, "CONFIG_FILE", cfg_file)
+    monkeypatch.delenv("NEURALFORGE_API_URL", raising=False)
+
+    res = creds_mod.set_cluster_credentials("192.168.10.252:32442", "<your_username>", "<your_password>")
+    assert res["success"] is True
+    assert res["api_url"] == "http://192.168.10.252:32442"
+    assert res["control_host"] == "192.168.10.252"
+
+    loaded = creds_mod.get_credentials()
+    assert loaded["api_url"] == "http://192.168.10.252:32442"
+    assert loaded["control_host"] == "192.168.10.252"
+
+    res_plain = creds_mod.set_cluster_credentials("10.0.0.15", "<your_username>", "<your_password>")
+    assert res_plain["api_url"] == "http://10.0.0.15:23442"
+    assert res_plain["control_host"] == "10.0.0.15"
+
+
+def test_get_credentials_falls_back_to_neuralforge_api_url_env(tmp_path, monkeypatch) -> None:
+    """Validates that get_credentials reads NEURALFORGE_API_URL when no local config file exists.
+
+    Also verifies that ValueError is raised when neither the config file nor the
+    NEURALFORGE_API_URL environment variable is configured.
+    """
+    missing_cfg = tmp_path / "nonexistent.json"
+    monkeypatch.setattr(creds_mod, "CONFIG_FILE", missing_cfg)
+    monkeypatch.delenv("NEURALFORGE_API_URL", raising=False)
+
+    with pytest.raises(ValueError, match="NEURALFORGE_API_URL"):
+        creds_mod.get_credentials()
+
+    monkeypatch.setenv("NEURALFORGE_API_URL", "http://192.168.10.252:30442/")
+    monkeypatch.setenv("CIFS_USER", "<your_username>")
+    monkeypatch.setenv("CIFS_PASS", "<your_password>")
+
+    creds = creds_mod.get_credentials()
+    assert creds["api_url"] == "http://192.168.10.252:30442"
+    assert creds["control_host"] == "192.168.10.252"
+    assert creds["cifs_user"] == "<your_username>"
+
+
+def test_wpipe_startup_pipeline_version_bump() -> None:
+    """Validates that mcp_server_pipeline and package metadata report version 0.5.3."""
+    import wyolo_mcp
+    from pipelines import VERSION, mcp_server_pipeline
+
+    assert wyolo_mcp.__version__ == "0.5.3"
+    assert VERSION == "0.5.3"
+    pipe = mcp_server_pipeline()
+    ctx = pipe.run({})
+    assert ctx["mcp_ready"] is True

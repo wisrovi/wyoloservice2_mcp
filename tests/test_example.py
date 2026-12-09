@@ -101,12 +101,12 @@ def test_get_credentials_falls_back_to_neuralforge_api_url_env(tmp_path, monkeyp
 
 
 def test_wpipe_startup_pipeline_version_bump() -> None:
-    """Validates that mcp_server_pipeline and package metadata report version 0.5.3."""
+    """Validates that mcp_server_pipeline and package metadata report version 0.5.4."""
     import wyolo_mcp
     from pipelines import VERSION, mcp_server_pipeline
 
-    assert wyolo_mcp.__version__ == "0.5.3"
-    assert VERSION == "0.5.3"
+    assert wyolo_mcp.__version__ == "0.5.4"
+    assert VERSION == "0.5.4"
     pipe = mcp_server_pipeline()
     ctx = pipe.run({})
     assert ctx["mcp_ready"] is True

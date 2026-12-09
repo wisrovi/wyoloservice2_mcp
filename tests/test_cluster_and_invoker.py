@@ -173,5 +173,43 @@ async def test_cluster_tools_ipv4_regex_and_classification_preflight(monkeypatch
 
     status = await get_cluster_status()
     assert status["tasks"]["running"][0]["worker_ip"] == "192.168.10.77"
-    assert (await recommend_training_node())["recommended_node"] == "192.168.10.77"
+    assert "executor_wyolo_executor_192.168.10.77.log" in status["tasks"]["running"][0]["log_commands"]["tail_log_file"]
+    rec_fallback = await recommend_training_node(min_vram_gb=12.0, batch_size=32, model="yolo11x.pt")
+    assert rec_fallback["recommended_node"] == "192.168.10.77"
+    assert rec_fallback["requested_constraints"]["model"] == "yolo11x.pt"
     assert (await preflight_check_node("192.168.10.77", "/datasets/medical/ages_classification"))["ready_to_launch"] is True
+
+
+@pytest.mark.asyncio
+async def test_recommend_training_node_forwards_model_param_to_cluster_admin(monkeypatch) -> None:
+    """Validates recommend_training_node forwards model, min_vram_gb, and batch_size to /api/v1/cluster/recommend-node."""
+    monkeypatch.setenv("NEURALFORGE_API_URL", "http://192.168.10.252:23442")
+    captured_params: Dict[str, Any] = {}
+
+    class FakeResp:
+        def __init__(self, code: int, body: Any) -> None:
+            self.status_code, self._body = code, body
+
+        def json(self) -> Any:
+            return self._body
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, **kwargs: Any) -> FakeResp:
+            if "recommend-node" in url:
+                captured_params.update(kwargs.get("params", {}))
+                return FakeResp(200, {"node": "192.168.10.68"})
+            return FakeResp(404, {})
+
+    monkeypatch.setattr("wyolo_mcp.utils.cluster_tools.httpx.AsyncClient", FakeAsyncClient)
+    res = await recommend_training_node(min_vram_gb=16.0, batch_size=24, model="yolo11l-seg.pt")
+    assert res["status"] == "success"
+    assert captured_params == {"model": "yolo11l-seg.pt", "min_vram_gb": 16.0, "batch_size": 24}

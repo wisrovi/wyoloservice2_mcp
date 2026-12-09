@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.5.4] - 2026-12-02
+### Fixed
+- **Executor Log Path Alignment (`cluster_tools.py`):** Updated `get_cluster_status` SSH tail command from `logs_{executor_name}.txt` to `executor_{executor_name}.log` to match actual Invoker log file naming.
+- **Model-Aware Node Recommendation (`cluster_tools.py`):** Added `model` parameter to `recommend_training_node` and passed `model` alongside `min_vram_gb` and `batch_size` to `/api/v1/cluster/recommend-node`.
+- Bumped MCP package and pipeline version to `0.5.4`.
+
 ## [0.5.3] - 2026-12-01
 ### Fixed
 - **MLflow Tracking Port, Experiment Resolution & Run Scoping:** Changed default MLflow port from `:5000` to `:23435` (overridable via `MLFLOW_PORT`, `MLFLOW_TRACKING_URI`, or `mlflow_url` from `GET /study/{study_id}`). Resolved `mlflow_experiment_id`, `mlflow_run_id`, and `study_name` via the Control Server API prior to querying MLflow so single-study queries never fail with `"Study <uuid> not found"` or mix unrelated runs in shared experiments.

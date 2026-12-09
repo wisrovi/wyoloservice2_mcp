@@ -58,7 +58,7 @@ async def get_cluster_status() -> Dict[str, Any]:
                         ename = f"wyolo_executor_{invoker_ip}"
                         task["log_commands"] = {
                             "docker_logs": f'ssh -t wyolo@{invoker_ip} "docker logs -f {ename}"',
-                            "tail_log_file": f'ssh -t wyolo@{invoker_ip} "tail -f /home/wyolo/train_service_results/logs_{ename}.txt"',
+                            "tail_log_file": f'ssh -t wyolo@{invoker_ip} "tail -f /home/wyolo/train_service_results/executor_{ename}.log"',
                         }
                     else:
                         task["log_commands"] = None
@@ -71,12 +71,17 @@ async def get_cluster_status() -> Dict[str, Any]:
             return {"status": "offline", "error": str(exc)}
 
 
-async def recommend_training_node(min_vram_gb: float = 8.0, batch_size: int = 16) -> Dict[str, Any]:
+async def recommend_training_node(
+    min_vram_gb: float = 8.0,
+    batch_size: int = 16,
+    model: str = "yolo11m.pt",
+) -> Dict[str, Any]:
     """Recommend optimal compute node using Cluster Control API (:8001/:30001) or local load fallback.
 
     Args:
         min_vram_gb: Minimum required GPU VRAM in gigabytes.
         batch_size: Target training batch size.
+        model: Target YOLO model weights identifier for VRAM profiling.
 
     Returns:
         Dict[str, Any]: Recommended node details and telemetry source metadata.
@@ -93,7 +98,7 @@ async def recommend_training_node(min_vram_gb: float = 8.0, batch_size: int = 16
             try:
                 res = await client.get(
                     f"{base_url}/api/v1/cluster/recommend-node",
-                    params={"min_vram_gb": min_vram_gb, "batch_size": batch_size},
+                    params={"model": model, "min_vram_gb": min_vram_gb, "batch_size": batch_size},
                     headers=headers,
                 )
                 if res.status_code == 200:
@@ -139,7 +144,7 @@ async def recommend_training_node(min_vram_gb: float = 8.0, batch_size: int = 16
                         "recommended_node": best,
                         "active_jobs_on_node": busy.get(best, 0),
                         "available_invokers": available,
-                        "requested_constraints": {"min_vram_gb": min_vram_gb, "batch_size": batch_size},
+                        "requested_constraints": {"model": model, "min_vram_gb": min_vram_gb, "batch_size": batch_size},
                     }
             return {"status": "warning", "message": "No active invoker nodes available in cluster."}
         except Exception as exc:

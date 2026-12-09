@@ -7,7 +7,7 @@
 
 # NeuralForgeAI MCP Server (`wyoloservice-mcp`)
 
-[![Version](https://img.shields.io/badge/version-0.5.3-blue.svg)](https://github.com/wisrovi/wyoloservice2_mcp)
+[![Version](https://img.shields.io/badge/version-0.5.4-blue.svg)](https://github.com/wisrovi/wyoloservice2_mcp)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/wyoloservice-mcp.svg)](https://pypi.org/project/wyoloservice-mcp/)
 
@@ -122,6 +122,7 @@ All unit tests execute inside an isolated `python:3.10-slim` Docker container wi
 
 ## Changelog
 
+- **v0.5.4 (2026-12-02)**: Aligned executor tail log path in `get_cluster_status` to `executor_{executor_name}.log` matching Invoker log streaming, and forwarded `model` alongside `min_vram_gb` and `batch_size` to Cluster Control `/api/v1/cluster/recommend-node`.
 - **v0.5.3 (2026-12-01)**: Fixed MLflow `:23435` port and `/study/{id}` run scoping, HTTP-first XAI/heatmap/artifact streaming, Optuna sampler normalization (`TPESampler`, `CmaEsSampler`, `RandomSampler`), `wredis` queue management with Kubernetes node resolution and 7-day Celery `visibility_timeout`, manager exclusion in Docker pull broadcasts, injection-safe CIFS dataset checks, IPv4 regex worker resolution, and `NEURALFORGE_API_URL` / `host:port` credential support.
 - **v0.5.2 (2026-11-06)**: Refactored repository into modular WPipe architecture under 200 lines per file.
 - **v0.5.1 (2026-11-03)**: Added vision `style` injection in `generate_training_yaml`.
